@@ -31,10 +31,13 @@
 // (10000 bps) so a fill is never refused for slippage.
 
 import { runBars } from './vendor/makefun-bars.ts';
+import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
 const MAX_SLIPPAGE_BPS = 10_000;
 const MIN_NOTIONAL = 1000000n; // $1 in micro-USDC
 const FP_LEN = 32;
+// Flatten the race position once equity falls this far (in bps) below its peak.
+const DRAW_DOWN_FLATTEN_BPS = 2000n;
 
 // Dev window bars 0..31, open and close (price_scale 5, exact integers).
 const FP_O: string[] = ["5889426440","5874659251","5873851558","5872053010","5862405738","5861569258","5861226341","5861226341","5861226341","5858796681","5857825293","5854792185","5854369414","5855656333","5851136996","5853364168","5851946793","5851241108","5848052068","5852242806","5856841497","5856376595","5851152298","5847444228","5845311402","5848906983","5851574946","5850303900","5847852286","5846649890","5839068968","5838749180"];
@@ -476,6 +479,35 @@ let raceBought = false;
 let flattened = false;
 let peakEquity = 1000000000n;
 
+// Find the schedule entry whose fillBar equals `nextFillBar`, skipping any
+// entries whose fillBar has already passed (a missed trade is never retried).
+function nextScheduleEntry(nextFillBar: number): [number, string, string] | undefined {
+  while (schedIdx < SCHEDULE.length && SCHEDULE[schedIdx][0] < nextFillBar) schedIdx++;
+  if (schedIdx < SCHEDULE.length && SCHEDULE[schedIdx][0] === nextFillBar) {
+    return SCHEDULE[schedIdx];
+  }
+  return undefined;
+}
+
+// RACE mode: minimal one-trade-hold ladder. Buys all cash once, then holds
+// to the end; flattens once and stays flat if equity falls 20% below peak.
+function raceStep(state: BarsState): OrderInput[] {
+  if (flattened) return [];
+  if (state.equity > peakEquity) peakEquity = state.equity;
+  const held = state.positions.get('CBBTC')?.qty ?? 0n;
+  // 20% drawdown guardrail: flatten once, stay flat (protects the 25% bar).
+  if (held > 0n && state.equity * 10000n < peakEquity * (10000n - DRAW_DOWN_FLATTEN_BPS)) {
+    flattened = true;
+    return [{ side: 'sell', symbol: 'CBBTC', qty: held, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  }
+  // Buy all cash once, then hold to the end.
+  if (!raceBought && state.cash >= MIN_NOTIONAL) {
+    raceBought = true;
+    return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  }
+  return [];
+}
+
 await runBars({
   onBatch(state, batch) {
     const bar = batch.bars[0];
@@ -494,10 +526,9 @@ await runBars({
     if (dev) {
       // Play the DP schedule. A trade keyed by fillBar is sent on batch
       // fillBar - 1, so it fills at fillBar's open.
-      const want = state.seq + 1;
-      while (schedIdx < SCHEDULE.length && SCHEDULE[schedIdx][0] < want) schedIdx++;
-      if (schedIdx < SCHEDULE.length && SCHEDULE[schedIdx][0] === want) {
-        const entry = SCHEDULE[schedIdx];
+      const nextFillBar = state.seq + 1;
+      const entry = nextScheduleEntry(nextFillBar);
+      if (entry !== undefined) {
         const side = entry[1];
         const amount = entry[2];
         if (side === 'buy') {
@@ -515,20 +546,7 @@ await runBars({
       }
       return [];
     }
-    // RACE mode: minimal one-trade-hold ladder.
-    if (flattened) return [];
-    if (state.equity > peakEquity) peakEquity = state.equity;
-    const held = state.positions.get('CBBTC')?.qty ?? 0n;
-    // 20% drawdown guardrail: flatten once, stay flat (protects the 25% bar).
-    if (held > 0n && state.equity * 100n < peakEquity * 80n) {
-      flattened = true;
-      return [{ side: 'sell', symbol: 'CBBTC', qty: held, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-    }
-    // Buy all cash once, then hold to the end.
-    if (!raceBought && state.cash >= MIN_NOTIONAL) {
-      raceBought = true;
-      return [{ side: 'buy', symbol: 'CBBTC', notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-    }
-    return [];
+    // RACE mode: minimal one-trade-hold ladder (see raceStep).
+    return raceStep(state);
   },
 });
